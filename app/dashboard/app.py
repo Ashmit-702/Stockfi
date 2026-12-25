@@ -1,426 +1,369 @@
 """
-dashboard/app.py - SentiFi India — Premium Finance Dashboard
-Clean, professional trading terminal aesthetic.
+dashboard/app.py - The SentiFi interface.
+
+The address bar holds the state (?s=TCS, ?view=board), so every view can be
+linked, bookmarked and reached with the back button.
 """
 
-import requests
-import pandas as pd
-import plotly.graph_objects as go
+import logging
+from pathlib import Path
+from urllib.parse import parse_qs, quote
+
 import dash
-from dash import dcc, html, Input, Output, State
-import dash_bootstrap_components as dbc
-import os
+from dash import Input, Output, State, dcc, html
 
-SIGNAL_COLORS = {"BUY": "#00D4AA", "SELL": "#FF4757", "HOLD": "#FFA502"}
-SIGNAL_BG = {"BUY": "rgba(0,212,170,0.08)", "SELL": "rgba(255,71,87,0.08)", "HOLD": "rgba(255,165,2,0.08)"}
+from app import service
+from app.dashboard.figures import RANGES, price_figure, relative_figure, seal, tone_figure
+from app.dashboard.format import MISSING, ago, big_money, day, money, pct, signed
+from app.signals.engine import CUTOFF, WEIGHTS
+from app.stock.universe import UNIVERSE, WATCHLIST, UnknownTicker
 
-INDIAN_STOCKS = [
-    ("RELIANCE", "Reliance"),
-    ("TCS", "TCS"),
-    ("INFY", "Infosys"),
-    ("HDFCBANK", "HDFC Bank"),
-    ("WIPRO", "Wipro"),
-    ("TATAMOTORS", "Tata Motors"),
-    ("SBIN", "SBI"),
-    ("ICICIBANK", "ICICI Bank"),
-    ("BAJFINANCE", "Bajaj Fin"),
-    ("ADANIENT", "Adani Ent"),
-]
+log = logging.getLogger("sentifi.dashboard")
+
+HOME = "/dashboard/"
+GRAPH = {"displayModeBar": False, "responsive": True}
+STORIES_SHOWN = 7
 
 dash_app = dash.Dash(
     __name__,
-    requests_pathname_prefix="/dashboard/",
-    external_stylesheets=[
-        dbc.themes.DARKLY,
-        "https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap"
-    ],
-    title="SentiFi — Indian Market Intelligence",
+    requests_pathname_prefix=HOME,
+    assets_folder=str(Path(__file__).resolve().parents[2] / "assets"),
+    title="SentiFi",
+    update_title=None,
+    eager_loading=True,  # charts must be there on first paint
+    suppress_callback_exceptions=True,
+    meta_tags=[{"name": "viewport", "content": "width=device-width, initial-scale=1"}],
 )
 
 
-CARD_STYLE = {
-    "backgroundColor": "#131720",
-    "border": "1px solid #1E2636",
-    "borderRadius": "8px",
-}
+def stock_url(symbol: str) -> str:
+    return f"{HOME}?s={quote(symbol)}"
 
-LABEL_STYLE = {
-    "fontSize": "11px",
-    "fontWeight": "600",
-    "letterSpacing": "0.08em",
-    "color": "#4A5568",
-    "textTransform": "uppercase",
-    "marginBottom": "4px",
-    "fontFamily": "Inter, sans-serif",
-}
 
-VALUE_STYLE = {
-    "fontSize": "22px",
-    "fontWeight": "700",
-    "color": "#E2E8F0",
-    "fontFamily": "JetBrains Mono, monospace",
-    "margin": "0",
-}
-
-dash_app.layout = html.Div(
-    style={"backgroundColor": "#0B0F1A", "minHeight": "100vh", "fontFamily": "Inter, sans-serif"},
-    children=[
-        # Top navbar
-        html.Div(
-            style={
-                "backgroundColor": "#0D1117",
-                "borderBottom": "1px solid #1E2636",
-                "padding": "0 32px",
-                "display": "flex",
-                "alignItems": "center",
-                "justifyContent": "space-between",
-                "height": "56px",
-            },
-            children=[
-                html.Div([
-                    html.Span("SENTIFI", style={
-                        "fontSize": "18px", "fontWeight": "700",
-                        "color": "#00D4AA", "fontFamily": "JetBrains Mono, monospace",
-                        "letterSpacing": "0.15em",
-                    }),
-                    html.Span(" INDIA", style={
-                        "fontSize": "18px", "fontWeight": "300",
-                        "color": "#4A5568", "fontFamily": "JetBrains Mono, monospace",
-                        "letterSpacing": "0.15em",
-                    }),
-                ]),
-                html.Div("AI-Powered Market Sentiment · NSE / BSE", style={
-                    "fontSize": "12px", "color": "#4A5568",
-                    "fontFamily": "Inter, sans-serif", "letterSpacing": "0.05em",
-                }),
-            ]
-        ),
-
-        # Main content
-        html.Div(style={"padding": "24px 32px"}, children=[
-
-            # Search row
-            html.Div(style={"marginBottom": "20px"}, children=[
-                html.Div(style={"display": "flex", "gap": "10px", "marginBottom": "10px"}, children=[
-                    dcc.Input(
-                        id="ticker-input",
-                        placeholder="e.g. RELIANCE  ·  TCS  ·  HDFCBANK  ·  AAPL",
-                        type="text",
-                        debounce=False,
-                        style={
-                            "flex": "1",
-                            "minWidth": "0",
-                            "backgroundColor": "#1A2035",
-                            "border": "1px solid #2D3A52",
-                            "borderRadius": "6px",
-                            "color": "#FFFFFF",
-                            "padding": "11px 16px",
-                            "fontSize": "14px",
-                            "fontFamily": "Inter, sans-serif",
-                            "outline": "none",
-                        }
-                    ),
-                    html.Button(
-                        "ANALYZE",
-                        id="analyze-btn",
-                        n_clicks=0,
-                        style={
-                            "flexShrink": "0",
-                            "backgroundColor": "#00D4AA",
-                            "color": "#0B0F1A",
-                            "border": "none",
-                            "borderRadius": "6px",
-                            "padding": "11px 28px",
-                            "fontSize": "13px",
-                            "fontWeight": "700",
-                            "letterSpacing": "0.1em",
-                            "cursor": "pointer",
-                            "fontFamily": "Inter, sans-serif",
-                            "whiteSpace": "nowrap",
-                        }
-                    ),
-                ]),
-                html.Div(style={"display": "flex", "gap": "12px", "alignItems": "center"}, children=[
-                    html.Span("Sources:", style={"color": "#4A5568", "fontSize": "12px"}),
-                    dbc.Checklist(
-                        options=[
-                            {"label": "News (ET/MC)", "value": "reddit"},
-                            {"label": "Twitter/X", "value": "twitter"},
-                        ],
-                        value=["reddit", "twitter"],
-                        id="source-toggle",
-                        inline=True,
-                        style={"color": "#A0AEC0", "fontSize": "13px"},
-                    ),
-                ]),
-            ]),
-
-                        # Quick picks
-            html.Div(style={"marginBottom": "28px"}, children=[
-                html.Div("NSE TOP PICKS", style=LABEL_STYLE),
-                html.Div(
-                    style={"display": "flex", "gap": "8px", "flexWrap": "wrap"},
-                    children=[
-                        html.Button(
-                            label,
-                            id=f"quick-{ticker}",
-                            n_clicks=0,
-                            style={
-                                "backgroundColor": "#131720",
-                                "color": "#A0AEC0",
-                                "border": "1px solid #1E2636",
-                                "borderRadius": "4px",
-                                "padding": "6px 14px",
-                                "fontSize": "12px",
-                                "fontWeight": "500",
-                                "cursor": "pointer",
-                                "fontFamily": "JetBrains Mono, monospace",
-                                "letterSpacing": "0.05em",
-                            }
-                        )
-                        for ticker, label in INDIAN_STOCKS
-                    ]
-                ),
-            ]),
-
-            # Dashboard content
-            dcc.Loading(
-                id="loading", type="circle", color="#00D4AA",
-                children=html.Div(id="dashboard-content"),
-            ),
-
-            dcc.Store(id="analysis-store"),
+dash_app.layout = html.Div(className="page", children=[
+    dcc.Location(id="url", refresh=False),
+    html.Header(className="top", children=[
+        dcc.Link("SentiFi", href=HOME, className="wordmark"),
+        html.Div(className="search", role="search", children=[
+            dcc.Input(id="query", type="text", placeholder="Company or symbol", list="names", debounce=False,
+                      autoComplete="off", className="search-box"),
+            html.Datalist(id="names", children=[html.Option(value=s, label=v[0]) for s, v in UNIVERSE.items()]),
+            html.Button("Analyse", id="go", n_clicks=0, className="search-go"),
         ]),
-    ]
-)
-
-
-def stat_card(label, value, color="#E2E8F0"):
-    return html.Div(
-        style={**CARD_STYLE, "padding": "20px 24px"},
-        children=[
-            html.Div(label, style=LABEL_STYLE),
-            html.Div(value, style={**VALUE_STYLE, "color": color}),
-        ]
-    )
-
-
-def make_signal_card(signal_data):
-    sig = signal_data.get("signal", "HOLD")
-    color = SIGNAL_COLORS.get(sig, "#FFA502")
-    bg = SIGNAL_BG.get(sig, "rgba(255,165,2,0.08)")
-    score = signal_data.get("weighted_score", 0)
-    posts = signal_data.get("post_count", 0)
-    conf = signal_data.get("confidence", 0) * 100
-    reasoning = signal_data.get("reasoning", "")
-
-    return html.Div(
-        style={**CARD_STYLE, "padding": "28px", "backgroundColor": bg, "borderColor": color},
-        children=[
-            html.Div(LABEL_STYLE["textTransform"] and "SIGNAL", style=LABEL_STYLE),
-            html.Div(sig, style={
-                "fontSize": "52px", "fontWeight": "800",
-                "color": color, "fontFamily": "JetBrains Mono, monospace",
-                "lineHeight": "1", "marginBottom": "16px",
-            }),
-            html.Div(style={"display": "flex", "gap": "24px", "marginBottom": "16px"}, children=[
-                html.Div([
-                    html.Div("SCORE", style=LABEL_STYLE),
-                    html.Div(f"{score:+.4f}", style={"color": color, "fontFamily": "JetBrains Mono", "fontWeight": "600", "fontSize": "16px"}),
-                ]),
-                html.Div([
-                    html.Div("POSTS", style=LABEL_STYLE),
-                    html.Div(str(posts), style={"color": "#E2E8F0", "fontFamily": "JetBrains Mono", "fontWeight": "600", "fontSize": "16px"}),
-                ]),
-                html.Div([
-                    html.Div("CONFIDENCE", style=LABEL_STYLE),
-                    html.Div(f"{conf:.1f}%", style={"color": "#E2E8F0", "fontFamily": "JetBrains Mono", "fontWeight": "600", "fontSize": "16px"}),
-                ]),
-            ]),
-            html.Div(style={"borderTop": "1px solid #1E2636", "paddingTop": "12px"}, children=[
-                html.Div(reasoning, style={"color": "#718096", "fontSize": "12px", "lineHeight": "1.6"}),
-            ]),
-        ]
-    )
-
-
-def make_price_chart(prices, currency="INR"):
-    if not prices:
-        return go.Figure()
-    df = pd.DataFrame(prices)
-    df["Date"] = pd.to_datetime(df["Date"])
-    symbol = "₹" if currency == "INR" else "$"
-    fig = go.Figure()
-    fig.add_trace(go.Candlestick(
-        x=df["Date"],
-        open=df["Open"], high=df["High"],
-        low=df["Low"], close=df["Close"],
-        increasing_line_color="#00D4AA", increasing_fillcolor="rgba(0,212,170,0.3)",
-        decreasing_line_color="#FF4757", decreasing_fillcolor="rgba(255,71,87,0.3)",
-        name="Price",
-    ))
-    fig.update_layout(
-        paper_bgcolor="#131720", plot_bgcolor="#0B0F1A",
-        font=dict(color="#718096", family="Inter, sans-serif", size=11),
-        xaxis=dict(gridcolor="#1E2636", showgrid=True, zeroline=False),
-        yaxis=dict(gridcolor="#1E2636", showgrid=True, zeroline=False, tickprefix=symbol),
-        margin=dict(t=10, b=10, l=10, r=10),
-        xaxis_rangeslider_visible=False,
-        hovermode="x unified",
-    )
-    return fig
-
-
-def make_sentiment_donut(label_dist):
-    labels = ["Positive", "Neutral", "Negative"]
-    values = [
-        label_dist.get("positive", 0),
-        label_dist.get("neutral", 0),
-        label_dist.get("negative", 0),
-    ]
-    fig = go.Figure(go.Pie(
-        labels=labels, values=values,
-        marker=dict(colors=["#00D4AA", "#2D3748", "#FF4757"]),
-        hole=0.65,
-        textfont=dict(color="#E2E8F0", size=12),
-        hovertemplate="%{label}: %{percent}<extra></extra>",
-    ))
-    fig.update_layout(
-        paper_bgcolor="#131720", plot_bgcolor="#131720",
-        font=dict(color="#E2E8F0", family="Inter, sans-serif"),
-        margin=dict(t=10, b=10, l=10, r=10),
-        legend=dict(font=dict(color="#A0AEC0", size=11), orientation="h", y=-0.1),
-        showlegend=True,
-        annotations=[dict(
-            text=f"{int(values[0]*100)}%<br><span style='font-size:10px'>positive</span>",
-            x=0.5, y=0.5, font_size=18, showarrow=False,
-            font=dict(color="#00D4AA", family="JetBrains Mono"),
-        )]
-    )
-    return fig
-
-
-def make_source_bar(reddit_score, twitter_score):
-    sources, scores, colors = [], [], []
-    if reddit_score is not None:
-        sources.append("News (ET/MC)"); scores.append(reddit_score); colors.append("#FF6314")
-    if twitter_score is not None:
-        sources.append("Twitter / X"); scores.append(twitter_score); colors.append("#1DA1F2")
-
-    fig = go.Figure(go.Bar(
-        x=sources, y=scores,
-        marker=dict(color=colors, opacity=0.85),
-        text=[f"{s:+.3f}" for s in scores],
-        textposition="outside",
-        textfont=dict(color="#E2E8F0", family="JetBrains Mono", size=13),
-        width=0.4,
-    ))
-    fig.update_layout(
-        paper_bgcolor="#131720", plot_bgcolor="#0B0F1A",
-        font=dict(color="#718096", family="Inter, sans-serif", size=11),
-        yaxis=dict(range=[-1, 1.3], gridcolor="#1E2636", zeroline=True, zerolinecolor="#2D3748"),
-        xaxis=dict(showgrid=False),
-        margin=dict(t=20, b=10, l=10, r=10),
-        showlegend=False,
-    )
-    return fig
-
-
-def _do_analysis(ticker, sources):
-    if not ticker:
-        return html.Div("Enter a ticker symbol above to begin analysis.",
-                        style={"color": "#4A5568", "textAlign": "center", "padding": "60px", "fontSize": "14px"}), {}
-    ticker = ticker.upper().strip()
-    sources_str = ",".join(sources) if sources else "reddit"
-    base = os.getenv("RENDER_EXTERNAL_URL", "http://localhost:8000")
-    try:
-        analysis = requests.get(f"{base}/analyze/{ticker}?sources={sources_str}&limit=50", timeout=120).json()
-        stock = requests.get(f"{base}/stock/{ticker}?days=30", timeout=60).json()
-    except Exception as e:
-        return html.Div(f"Error: {str(e)}", style={"color": "#FF4757", "padding": "20px"}), {}
-    prices = stock.get("prices", [])
-    info = stock.get("info", {})
-    stats = stock.get("stats", {})
-    currency = info.get("currency", "USD")
-    symbol = "\u20b9" if currency == "INR" else "$"
-    content = html.Div([
-        html.Div(style={"marginBottom": "20px", "paddingBottom": "16px", "borderBottom": "1px solid #1E2636"}, children=[
-            html.Div(style={"display": "flex", "justifyContent": "space-between", "alignItems": "flex-end"}, children=[
-                html.Div([
-                    html.Div(info.get("name", ticker), style={
-                        "fontSize": "18px", "fontWeight": "700", "color": "#E2E8F0",
-                        "marginBottom": "4px", "whiteSpace": "nowrap", "overflow": "hidden",
-                        "textOverflow": "ellipsis", "maxWidth": "600px"
-                    }),
-                    html.Div(style={"display": "flex", "gap": "20px"}, children=[
-                        html.Span(ticker, style={"color": "#00D4AA", "fontFamily": "JetBrains Mono", "fontSize": "13px", "fontWeight": "600"}),
-                        html.Span(info.get("exchange", ""), style={"color": "#4A5568", "fontSize": "12px"}),
-                        html.Span(info.get("sector", ""), style={"color": "#4A5568", "fontSize": "12px"}),
-                    ])
-                ]),
-                html.Div(style={"textAlign": "right"}, children=[
-                    html.Div(str(info.get("current_price", "N/A")), style={
-                        "fontSize": "28px", "fontWeight": "700", "color": "#E2E8F0", "fontFamily": "JetBrains Mono",
-                    }),
-                    html.Div(f"MCap: {info.get('market_cap', 'N/A')} \u00b7 PE: {info.get('pe_ratio', 'N/A')}",
-                             style={"color": "#4A5568", "fontSize": "12px"}),
-                ]),
-            ]),
+        html.Nav(className="nav", children=[
+            dcc.Link("Stock", href=HOME, id="nav-stock"),
+            dcc.Link("Board", href=f"{HOME}?view=board", id="nav-board"),
         ]),
-        html.Div(style={"display": "grid", "gridTemplateColumns": "1fr 1fr 1fr", "gap": "16px", "marginBottom": "16px"}, children=[
-            make_signal_card(analysis),
-            html.Div(style=CARD_STYLE, children=[
-                html.Div(style={"padding": "16px 20px 8px"}, children=[html.Div("SENTIMENT BREAKDOWN", style=LABEL_STYLE)]),
-                dcc.Graph(figure=make_sentiment_donut(analysis.get("label_distribution", {})), style={"height": "240px"}, config={"displayModeBar": False}),
-            ]),
-            html.Div(style=CARD_STYLE, children=[
-                html.Div(style={"padding": "16px 20px 8px"}, children=[html.Div("SCORE BY SOURCE", style=LABEL_STYLE)]),
-                dcc.Graph(figure=make_source_bar(analysis.get("reddit_score"), analysis.get("twitter_score")), style={"height": "240px"}, config={"displayModeBar": False}),
-            ]),
+    ]),
+    html.Div(className="watch", children=[
+        dcc.Link(UNIVERSE[s][0].split(" (")[0], href=stock_url(s)) for s in WATCHLIST
+    ]),
+    dcc.Loading(
+        delay_show=250, overlay_style={"visibility": "visible", "opacity": 0.35},
+        custom_spinner=html.Div("Reading prices and headlines…", className="busy", role="status"),
+        children=html.Main(id="view", className="view"),
+    ),
+    html.Footer("SentiFi describes current conditions for study. It is not investment advice.", className="foot"),
+])
+
+
+# --- building blocks -------------------------------------------------------
+
+def message(title: str, body: str):
+    return html.Section(className="message", children=[html.H1(title), html.P(body)])
+
+
+def tone(value: float, smallest: float = 0.0) -> str:
+    """Colour class. Values that would print as zero stay uncoloured."""
+    return "" if abs(value) <= smallest else "up" if value > 0 else "down"
+
+
+def diverging(value: float, limit: float):
+    """A bar growing left or right from a centre line."""
+    width = min(abs(value) / limit, 1) * 50
+    side = {"left": "50%"} if value >= 0 else {"right": "50%"}
+    return html.Span(className="div-track", children=html.Span(
+        className=f"div-fill {tone(value)}", style={"width": f"{width:.1f}%", **side}), **{"aria-hidden": "true"})
+
+
+def panel(title: str, *children, note: str | None = None, className: str = ""):
+    head = [html.H2(title)] + ([html.P(note, className="note")] if note else [])
+    return html.Section(className=f"panel {className}", children=[html.Div(head, className="panel-head"), *children])
+
+
+def title_row(a: dict):
+    c, sign = a["company"], a["company"]["currency_sign"]
+    facts = [("Market value", big_money(c["market_cap"], sign)),
+             ("Price to earnings", f"{c['pe_ratio']:.1f}" if c["pe_ratio"] else MISSING),
+             ("Price to book", f"{c['price_to_book']:.1f}" if c["price_to_book"] else MISSING),
+             ("52-week closes", f"{money(a['risk']['low_52w'], sign, 0)} to {money(a['risk']['high_52w'], sign, 0)}")]
+    where = ", ".join(x for x in (f"{c['exchange']}: {a['ticker']}", c["sector"]) if x)
+    return html.Section(className="title", children=[
+        html.Div([html.H1(c["name"]), html.P(where, className="note")]),
+        html.Div(className="quote", children=[
+            html.Div(money(a["price"], sign), className="price"),
+            html.Div([html.Span(pct(a["change_pct"], 2, sign=True), className=f"move {tone(a['change_pct'], 0.00005)}"),
+                      f" at close, {day(a['as_of'])}"], className="note"),
         ]),
-        html.Div(style={**CARD_STYLE, "marginBottom": "16px"}, children=[
-            html.Div(style={"padding": "16px 20px 8px", "display": "flex", "justifyContent": "space-between"}, children=[
-                html.Div("30-DAY PRICE CHART", style=LABEL_STYLE),
-                html.Div(f"Volatility: {stats.get('volatility_pct', 'N/A')}%  \u00b7  Range: {symbol}{stats.get('min_price', 'N/A')} \u2014 {symbol}{stats.get('max_price', 'N/A')}",
-                         style={"color": "#4A5568", "fontSize": "11px", "fontFamily": "JetBrains Mono"}),
-            ]),
-            dcc.Graph(figure=make_price_chart(prices, currency), style={"height": "320px"}, config={"displayModeBar": False}),
+        html.Dl(className="facts", children=[html.Div([html.Dt(k), html.Dd(v)]) for k, v in facts]),
+    ])
+
+
+def scale(v: dict):
+    """The -100 to +100 line with the cut-offs, the score and its likely range."""
+    def place(x):
+        return (max(-100, min(100, x)) + 100) / 2
+
+    low, high = place(v["score"] - 1.645 * v["std_error"]), place(v["score"] + 1.645 * v["std_error"])
+    return html.Div(className="scale", children=[
+        html.Div(className="scale-line", children=[
+            html.Span(className="scale-range", style={"left": f"{low:.1f}%", "width": f"{high - low:.1f}%"}),
+            *[html.Span(className="scale-cut", style={"left": f"{place(x):.1f}%"}) for x in (-CUTOFF, CUTOFF)],
+            html.Span(className="scale-dot", style={"left": f"{place(v['score']):.1f}%"}),
         ]),
-        html.Div(style={"display": "grid", "gridTemplateColumns": "repeat(4, 1fr)", "gap": "12px"}, children=[
-            stat_card("AVG PRICE (30D)", f"{symbol}{stats.get('mean_price', 'N/A')}"),
-            stat_card("52W HIGH", str(info.get("52w_high", "N/A")), "#00D4AA"),
-            stat_card("52W LOW", str(info.get("52w_low", "N/A")), "#FF4757"),
-            stat_card("VOLATILITY", f"{stats.get('volatility_pct', 'N/A')}%"),
+        html.Div(className="scale-zones", children=[html.Span("Sell"), html.Span("Hold"), html.Span("Buy")]),
+    ])
+
+
+def verdict_panel(a: dict):
+    v = a["verdict"]
+    if abs(v["score"]) < 1:
+        lean = "The evidence is evenly balanced."
+    else:
+        lean = (f"{v['lean_probability'] * 100:.0f}% likely that the true reading is "
+                f"{'above' if v['score'] > 0 else 'below'} zero, given noise in the inputs.")
+    alt = "Seal with one ring per factor: " + ", ".join(f"{p['name']} {signed(p['value'], 2)}" for p in v["parts"])
+    return html.Section(className="verdict", children=[
+        html.Figure(className="seal", children=[
+            html.Img(src=seal(v["parts"]), alt=alt),
+            html.Div(signed(v["score"], 1), className="seal-score"),
+        ]),
+        html.Div(className="verdict-main", children=[
+            html.H2(v["signal"].capitalize(), className="signal"),
+            html.P(v["summary"], className="summary"),
+            scale(v),
+            html.P(lean, className="lean"),
+        ]),
+        html.Div(className="parts", children=[
+            html.H3("What makes up the score"),
+            *[html.Div(className="part", children=[
+                html.Span(p["name"]), diverging(p["points"], 40), html.Span(signed(p["points"], 1), className="num"),
+            ]) for p in v["parts"]],
+            html.Div(className="part total", children=[html.Span("Score"), html.Span(),
+                                                       html.Span(signed(v["score"], 1), className="num")]),
+            html.P("Each ring of the seal is one factor, in this order from the outside in. "
+                   "Deeper waves mean a stronger push.", className="fine"),
         ]),
     ])
-    return content, analysis
 
 
-@dash_app.callback(
-    Output("ticker-input", "value"),
-    Output("dashboard-content", "children", allow_duplicate=True),
-    Output("analysis-store", "data", allow_duplicate=True),
-    [Input(f"quick-{t}", "n_clicks") for t, _ in INDIAN_STOCKS],
-    State("source-toggle", "value"),
-    prevent_initial_call=True,
-)
-def quick_pick_and_analyze(*args):
-    from dash import ctx
-    sources = args[-1]
-    if not ctx.triggered:
-        return dash.no_update, dash.no_update, dash.no_update
-    ticker = ctx.triggered[0]["prop_id"].split(".")[0].replace("quick-", "")
-    content, data = _do_analysis(ticker, sources or ["reddit", "twitter"])
-    return ticker, content, data
+def chart_panel(a: dict):
+    r, sign = a["range"], a["company"]["currency_sign"]
+    check = a["range_check"]
+    held = (f" On this stock the 8-in-10 range held {check['actual'] * 100:.0f}% of the time "
+            f"over {check['windows']} past periods." if check else "")
+    adjusted = [html.P(f"Prices before {day(d)} are scaled down to remove an overnight break that looks like a demerger.",
+                       className="note") for d in a["adjusted_on"]]
+
+    def radio(id_, options, value):
+        return dcc.RadioItems(id=id_, options=options, value=value, inline=True, className="switch")
+
+    steps = (5, 10, 20)
+    return html.Section(className="panel", children=[
+        html.Div(className="panel-head split", children=[
+            html.Div([html.H2("Price and the next 20 sessions"),
+                      html.P(f"Half of simulated paths end in the dark band and 8 in 10 in the light one, "
+                             f"assuming no drift.{held}", className="note")]),
+            html.Div(className="switches", children=[
+                radio("mode", {"price": "Price", "relative": f"Against {a['benchmark']}"}, "price"),
+                radio("span", list(RANGES), "6M"),
+            ]),
+        ]),
+        dcc.Graph(id="price-chart", config=GRAPH, style={"height": "400px"},
+                  figure=price_figure(service.price_series(a["company"]["yahoo_symbol"]), r, sign, "6M")),
+        *adjusted,
+        html.Details(className="more", children=[
+            html.Summary("Range as a table"),
+            html.Table([
+                html.Thead(html.Tr([html.Th("Sessions ahead"), html.Th("Low (1 in 10)"), html.Th("Middle"),
+                                    html.Th("High (1 in 10)")])),
+                html.Tbody([html.Tr([html.Td(str(n)), *[html.Td(money(r[k][n], sign)) for k in ("p10", "p50", "p90")]])
+                            for n in steps]),
+            ]),
+        ]),
+    ])
 
 
-@dash_app.callback(
-    Output("dashboard-content", "children"),
-    Output("analysis-store", "data"),
-    Input("analyze-btn", "n_clicks"),
-    State("ticker-input", "value"),
-    State("source-toggle", "value"),
-    prevent_initial_call=True,
-)
-def run_analysis(n_clicks, ticker, sources):
-    return _do_analysis(ticker, sources or ["reddit", "twitter"])
+def story(row: dict):
+    link = html.A(row["text"], href=row["url"], target="_blank", rel="noopener noreferrer") if row["url"] else row["text"]
+    outlets = f", {row['outlets']} outlets" if row["outlets"] > 1 else ""
+    return html.Li(className="story", children=[
+        html.Div([html.Div(link, className="headline"),
+                  html.Div(f"{row['publisher']}{outlets}, {ago(row['created_at'])}", className="fine")]),
+        diverging(row["score"], 1),
+        html.Span(signed(row["score"], 2), className="num"),
+    ])
+
+
+def news_panel(a: dict):
+    n = a["news"]
+    got = n["collection"]
+    if not n["stories"]:
+        return panel("News", html.P(got.get("error") or f"No headline in the past two weeks names {a['company']['name']}.",
+                                    className="empty"))
+    count = {k: sum(s["label"] == k for s in n["stories"]) for k in ("positive", "neutral", "negative")}
+    answered = [f"{name} ({c})" for name, c in got["feeds"].items() if c is not None]
+    silent = [name for name, c in got["feeds"].items() if c is None]
+    return panel(
+        "News",
+        html.P([html.Strong(f"{signed(n['weighted_score'], 2)} overall. "),
+                f"{count['positive']} positive, {count['neutral']} neutral and {count['negative']} negative stories "
+                f"in two weeks. After weighting for age and reach they count as {n['effective_count']:.0f}."]),
+        html.Div([html.Span("Positive stories per day above the line, negative below", className="fine"),
+                  dcc.Graph(figure=tone_figure(n["daily"]), config=GRAPH, style={"height": "150px"})]),
+        html.Ul([story(s) for s in n["stories"][:STORIES_SHOWN]], className="stories"),
+        html.Details(className="more", children=[
+            html.Summary(f"{len(n['stories']) - STORIES_SHOWN} older stories"),
+            html.Ul([story(s) for s in n["stories"][STORIES_SHOWN:]], className="stories"),
+        ]) if len(n["stories"]) > STORIES_SHOWN else None,
+        html.P(f"Read by {a['model']}. Items fetched: {', '.join(answered)}."
+               + (f" No answer from {', '.join(silent)}." if silent else ""), className="fine"),
+    )
+
+
+def risk_panel(a: dict):
+    r = a["risk"]
+    rows = [
+        ("A bad day", pct(r["var_95"]), "One day in 20 over the past year was worse than this."),
+        ("Average of those days", pct(r["cvar_95"]), "The typical loss on the worst 5% of days."),
+        ("Deepest fall", pct(r["max_drawdown"]), "From a peak to the following low, past year."),
+        ("Yearly swing", pct(r["volatility_now"], 0),
+         f"Volatility at the current pace. The past year averaged {pct(r['volatility_1y'], 0)}."),
+    ]
+    if r["beta"] is not None:
+        rows.append((f"Pull of {a['benchmark']}", f"{r['beta']:.2f}×",
+                     f"Move for each 1% in the index, which explains {pct(r['market_r2'], 0)} of daily moves."))
+    return panel("Risk", html.Dl(className="risk", children=[
+        html.Div([html.Dt([k, html.Span(why, className="fine")]), html.Dd(v)]) for k, v, why in rows]))
+
+
+def record_panel(a: dict):
+    t = a["track_record"]
+    if not t:
+        return panel("Would the price factors have worked?",
+                     html.P("This stock has too little price history to test.", className="empty"))
+    h = t["hits"]
+    if not h:
+        finding = "The score rarely left the hold zone, so there are too few calls to judge."
+    else:
+        verdict = ("better than a coin toss" if h["low"] > 0.5 else "worse than a coin toss" if h["high"] < 0.5
+                   else "no clear improvement on a coin toss")
+        finding = (f"Right direction {h['rate'] * 100:.0f}% of the time over about {h['independent_calls']} independent "
+                   f"calls. The likely range is {h['low'] * 100:.0f}% to {h['high'] * 100:.0f}%, so {verdict}.")
+    s, b = t["strategy"], t["buy_and_hold"]
+    return panel(
+        "Would the price factors have worked?",
+        html.P(finding),
+        html.Table([
+            html.Thead(html.Tr([html.Th(""), html.Th("Return a year"), html.Th("Deepest fall")])),
+            html.Tbody([
+                html.Tr([html.Td("Following the score"), html.Td(pct(s["cagr"], sign=True)), html.Td(pct(s["max_drawdown"]))]),
+                html.Tr([html.Td("Holding throughout"), html.Td(pct(b["cagr"], sign=True)), html.Td(pct(b["max_drawdown"]))]),
+            ]),
+        ]),
+        html.P(f"{day(t['from'])} to {day(t['to'])}. Invested {pct(t['time_invested'], 0)} of the time, in cash at 0% "
+               f"otherwise. Includes 0.1% cost per trade. News is not tested, because past headlines are not archived.",
+               className="fine"),
+    )
+
+
+def method():
+    w = {k: f"{v * 100:.0f}%" for k, v in WEIGHTS.items()}
+    rows = [
+        ("News", w["news"], "FinBERT scores each headline. Scores are averaged with a 3-day half-life, then pulled towards "
+                            "neutral when stories are few or disagree."),
+        ("Trend", w["trend"], "Returns over 20, 60 and 120 sessions, each divided by the swing you would expect from noise."),
+        ("Versus market", w["relative_strength"], "60-session return left over after removing the index's effect."),
+        ("Overstretch", w["reversal"], "Leans against extremes in 14-day RSI. Close to zero most of the time."),
+    ]
+    return html.Details(className="panel method", children=[
+        html.Summary("How the score works"),
+        html.Table([html.Thead(html.Tr([html.Th("Factor"), html.Th("Weight"), html.Th("What it measures")])),
+                    html.Tbody([html.Tr([html.Td(x) for x in row]) for row in rows])]),
+        html.P(f"A score of +{CUTOFF:.0f} or more reads as buy, −{CUTOFF:.0f} or less as sell. The weights are judgement "
+               "calls and were not tuned to past returns."),
+        html.P("Tested on 40 large NSE stocks from September 2022 to November 2026, the price factors showed no reliable "
+               "link with the following month's returns. Treat the score as a summary of conditions, not a forecast."),
+    ])
+
+
+def stock_view(a: dict):
+    return [
+        title_row(a), verdict_panel(a), chart_panel(a),
+        html.Div(className="columns", children=[
+            news_panel(a), html.Div(className="stack", children=[risk_panel(a), record_panel(a)])]),
+        method(),
+        dcc.Store(id="chart-data", data={"yahoo": a["company"]["yahoo_symbol"], "name": a["company"]["name"],
+                                         "sign": a["company"]["currency_sign"], "range": a["range"],
+                                         "benchmark": a["benchmark"]}),
+    ]
+
+
+def board_view(b: dict):
+    def cell(value):
+        return html.Td(html.Div([diverging(value, 1), html.Span(signed(value, 2), className="num")], className="cell"))
+
+    return [
+        html.Section(className="title", children=[html.Div([
+            html.H1("Large NSE stocks by price score"),
+            html.P(f"{len(b['rows'])} stocks at close, {day(b['as_of'])}. Price factors only: open a stock to add its news.",
+                   className="note")])]),
+        html.Section(className="panel board", tabIndex="0", children=html.Table([
+            html.Thead(html.Tr([html.Th(h) for h in ("Stock", "Sector", "Price", "Day", "Month", "Yearly swing",
+                                                      "Trend", "Versus market", "Overstretch", "Price score")])),
+            html.Tbody([html.Tr([
+                html.Td(dcc.Link(r["name"], href=stock_url(r["symbol"]))), html.Td(r["sector"]),
+                html.Td(money(r["price"], "₹")),
+                html.Td(pct(r["day"], 1, True), className=f"move {tone(r['day'], 0.0005)}"),
+                html.Td(pct(r["month"], 1, True), className=f"move {tone(r['month'], 0.0005)}"),
+                html.Td(pct(r["volatility"], 0)), cell(r["trend"]), cell(r["relative_strength"]), cell(r["reversal"]),
+                html.Td(html.Strong(signed(r["score"], 0))),
+            ]) for r in b["rows"]]),
+        ])),
+    ]
+
+
+# --- callbacks -------------------------------------------------------------
+
+@dash_app.callback(Output("url", "search"), Input("go", "n_clicks"), Input("query", "n_submit"), State("query", "value"),
+                   prevent_initial_call=True)
+def search(_clicks, _submit, text):
+    return f"?s={quote(text.strip())}" if text and text.strip() else dash.no_update
+
+
+@dash_app.callback(Output("view", "children"), Output("nav-stock", "className"), Output("nav-board", "className"),
+                   Output("query", "value"), Input("url", "search"))
+def show(query):
+    params = parse_qs((query or "").lstrip("?"))
+    on_board = params.get("view") == ["board"]
+    text = params.get("s", [WATCHLIST[0]])[0][:60]
+    try:
+        view = board_view(service.board()) if on_board else stock_view(service.analyze(text))
+    except UnknownTicker:
+        view = message(f"No stock found for “{text}”",
+                       "Try the exchange symbol, such as TATASTEEL, or pick a suggestion as you type.")
+    except service.NotEnoughHistory as exc:
+        view = message("Too new to score", str(exc))
+    except Exception:
+        log.exception("Could not render %s", query)
+        view = message("Market data did not arrive", "Yahoo Finance or the connection is not responding. Try again in a minute.")
+    return view, "" if on_board else "here", "here" if on_board else "", ""
+
+
+@dash_app.callback(Output("price-chart", "figure"), Input("mode", "value"), Input("span", "value"),
+                   State("chart-data", "data"), prevent_initial_call=True)
+def redraw(mode, span, data):
+    df = service.price_series(data["yahoo"])
+    if mode == "relative":
+        return relative_figure(df, data["name"], data["benchmark"], span)
+    return price_figure(df, data["range"], data["sign"], span)

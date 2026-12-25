@@ -12,6 +12,8 @@ services:
         fromDatabase:
           name: sentifi-db
           property: connectionString
+      - key: SENTIMENT_MODEL
+        value: auto
       - key: ENV
         value: production
       - key: PYTHON_VERSION

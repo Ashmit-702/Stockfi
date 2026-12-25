@@ -1,3 +1,3 @@
-from .engine import compute_signal, rolling_sentiment, correlation_matrix, Signal
+from .engine import Conviction, Signal, compute_conviction, compute_signal
 
-__all__ = ["compute_signal", "rolling_sentiment", "correlation_matrix", "Signal"]
+__all__ = ["Conviction", "Signal", "compute_conviction", "compute_signal"]

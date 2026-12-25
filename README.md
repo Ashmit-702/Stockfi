@@ -1,181 +1,119 @@
-# 📈 SentiFi — AI Market Sentiment Analyzer
+# SentiFi
 
-> Real-time stock sentiment analysis using **FinBERT** + Reddit + Twitter, with a live dashboard and REST API.
+SentiFi reads two weeks of news and five years of prices for a stock and gives one score from −100 to +100, with every part of that score visible. It covers NSE, BSE and US listings, and needs no API keys.
 
-Built with Python, FastAPI, Pandas, NumPy, Plotly Dash, and deployed on Render.
+## Run it
 
----
-
-## 🔥 Features
-
-- **FinBERT sentiment** — finance-specific BERT model (far better than generic models for stocks)
-- **Multi-source scraping** — Reddit (wallstreetbets, stocks, investing) + Twitter/X
-- **NumPy signal engine** — upvote-weighted scoring, normalization, thresholding → BUY / SELL / HOLD
-- **Pandas data pipeline** — cleaning, deduplication, rolling averages, correlation analysis
-- **Candlestick price chart** — 30-day OHLCV data via yFinance
-- **Live Dash dashboard** — all in one dark-themed UI
-- **REST API** — every feature accessible via clean endpoints
-- **PostgreSQL on Render** — persistent storage of all sentiment + signal history
-
----
-
-## 🗂 Project Structure
-
-```
-sentifi/
-├── main.py                    # FastAPI entry point
-├── requirements.txt
-├── render.yaml                # Render deployment config
-├── .env.example
-├── app/
-│   ├── db.py                  # SQLAlchemy models
-│   ├── scraper/
-│   │   ├── reddit.py          # PRAW scraper → Pandas DataFrame
-│   │   └── twitter.py         # Tweepy v2 scraper → Pandas DataFrame
-│   ├── sentiment/
-│   │   └── analyzer.py        # FinBERT inference (batched)
-│   ├── signals/
-│   │   └── engine.py          # NumPy signal computation
-│   ├── stock/
-│   │   └── fetcher.py         # yFinance price data
-│   ├── api/
-│   │   └── routes.py          # FastAPI routes
-│   └── dashboard/
-│       └── app.py             # Plotly Dash UI
-└── tests/
-    └── test_signals.py        # Pytest unit tests
-```
-
----
-
-## ⚙️ Local Setup
-
-### 1. Clone & install
 ```bash
-git clone https://github.com/yourusername/sentifi.git
-cd sentifi
 python -m venv venv
-source venv/bin/activate        # Windows: venv\Scripts\activate
+venv\Scripts\activate            # macOS/Linux: source venv/bin/activate
 pip install -r requirements.txt
-```
-
-### 2. Set up environment variables
-```bash
-cp .env.example .env
-# Fill in your API keys in .env
-```
-
-**Getting API keys:**
-- **Reddit**: Go to https://www.reddit.com/prefs/apps → Create app → Script type
-- **Twitter/X**: Go to https://developer.twitter.com → Create project → Get Bearer Token (free tier works)
-
-### 3. Run locally
-```bash
 python main.py
 ```
 
-- API docs: http://localhost:8000/docs
-- Dashboard: http://localhost:8000/dashboard
+Open http://localhost:8000/dashboard/. API docs are at http://localhost:8000/docs.
 
-### 4. Run tests
-```bash
-pytest tests/ -v
-```
+The first start downloads FinBERT (110 MB) once. Do this before presenting. If the model cannot load, SentiFi falls back to a word-list model and the News panel says which one was used.
 
----
+Optional settings are in `.env.example`. Copy it to `.env` to add an X (Twitter) token. Run the tests with `pytest`.
 
-## 🚀 Deploy to Render (Free)
-
-### Option A — Auto deploy with render.yaml (recommended)
-1. Push code to GitHub
-2. Go to https://render.com → New → Blueprint
-3. Connect your repo → Render reads `render.yaml` automatically
-4. Add your secret env vars in the Render dashboard:
-   - `REDDIT_CLIENT_ID`
-   - `REDDIT_CLIENT_SECRET`
-   - `TWITTER_BEARER_TOKEN`
-5. Deploy → your app is live!
-
-### Option B — Manual setup
-1. New Web Service → connect GitHub repo
-2. Build command: `pip install -r requirements.txt`
-3. Start command: `gunicorn main:app --workers 2 --worker-class uvicorn.workers.UvicornWorker --bind 0.0.0.0:$PORT --timeout 120`
-4. Add a free PostgreSQL database → copy connection string to `DATABASE_URL` env var
-5. Add remaining env vars → Deploy
-
----
-
-## 📡 API Endpoints
-
-| Method | Endpoint | Description |
-|--------|----------|-------------|
-| GET | `/analyze/{ticker}` | Scrape + analyze + return BUY/SELL/HOLD signal |
-| GET | `/stock/{ticker}` | Historical price data + stats |
-| GET | `/history/{ticker}` | Past sentiment records from DB |
-| GET | `/signals/{ticker}` | Past signals from DB |
-| GET | `/health` | Health check |
-| GET | `/docs` | Interactive Swagger UI |
-| GET | `/dashboard` | Live Dash dashboard |
-
-### Example requests
-```bash
-# Analyze AAPL from both sources
-curl http://localhost:8000/analyze/AAPL?sources=reddit,twitter&limit=50
-
-# Get 30-day price data
-curl http://localhost:8000/stock/TSLA?days=30
-
-# Get past signals
-curl http://localhost:8000/signals/NVDA
-```
-
----
-
-## 🧠 How the Signal Engine Works
+## How a score is made
 
 ```
-Scraped posts
-     ↓
-Pandas cleaning (dedup, URL removal, length filter)
-     ↓
-FinBERT inference → score (-1 to +1), label, confidence
-     ↓
-NumPy weighting:
-  - weights = upvotes / upvotes.sum()       (popularity weighting)
-  - weighted_score = dot(weights, scores)   (NumPy dot product)
-  - final = clip(weighted_score, -1, 1)     (NumPy clip)
-     ↓
-Threshold:
-  final > 0.15  → BUY
-  final < -0.15 → SELL
-  else          → HOLD
+Google News, Bing News, Yahoo Finance,      Yahoo Finance daily prices
+five Indian business papers, X (optional)   (demerger gaps removed)
+              |                                       |
+ keep headlines naming the company         trend, strength against the
+ merge retellings of one story             index, overstretch
+              |                                       |
+ FinBERT score per story                              |
+ weight by age and reach,                             |
+ shrink when evidence is thin                         |
+              +------------------ + ------------------+
+                                  |
+                     score, likely range, verdict
 ```
 
----
+| Factor | Weight | Formula |
+|---|---|---|
+| News | 40% | `tanh(2.5 × s)`, where `s` is the shrunk news tone |
+| Trend | 25% | `tanh(mean of r_L / (σ√L))` for L = 20, 60, 120 sessions |
+| Versus market | 20% | `tanh(Σe / (σ_e√60))`, where `e = r − β × r_index` |
+| Overstretch | 15% | `−((RSI₁₄ − 50) / 30)³`, limited to ±1 |
 
-## 📊 Tech Stack
++20 or more reads as buy, −20 or less as sell. The weights are judgement calls and were not tuned to past returns.
 
-| Layer | Tech |
-|-------|------|
-| Backend API | FastAPI + Uvicorn |
-| Sentiment Model | FinBERT (ProsusAI/finbert) via HuggingFace |
-| Data Processing | Pandas + NumPy |
-| Reddit Scraping | PRAW |
-| Twitter Scraping | Tweepy v2 |
-| Stock Data | yFinance |
-| Dashboard | Plotly Dash + Dash Bootstrap |
-| Database | SQLite (dev) / PostgreSQL (prod) |
-| ORM | SQLAlchemy |
-| Deployment | Render + Gunicorn |
+**News tone.** Story weight is `0.5^(age / 3 days) × (1 + ln outlets) × (1 + ¼ ln(1 + likes))`. With `n_eff = (Σw)² / Σw²`, the weighted mean is multiplied by `τ² / (τ² + σ²/n_eff)`, so few or conflicting stories pull the result towards neutral.
 
----
+**Price range.** Filtered historical simulation: 5,000 paths that redraw the stock's own volatility-scaled daily shocks, with GARCH(1,1) volatility and no drift.
 
-## ⚠️ Disclaimer
+**Uncertainty.** Errors in each factor are carried through `tanh` by the delta method and added in quadrature. The "% likely" figure says how sure the *reading* is, not how likely the price is to move.
 
-SentiFi is for **educational purposes only**. It is not financial advice. Never make investment decisions based solely on sentiment signals.
+## What was measured
 
----
+Sentiment, on 2,388 labelled financial tweets (`scripts/benchmark_sentiment.py`):
 
-## 👤 Author
+| Model | Accuracy | Macro-F1 | Wrong direction* |
+|---|---|---|---|
+| Version 1 (VADER with custom words) | 48.7% | 0.45 | 22.9% |
+| **FinBERT, int8 ONNX** | **75.3%** | **0.67** | **10.9%** |
 
-**Ashmit Vijay Singh** — https://www.linkedin.com/in/ashmitvsingh/[LinkdIn]
+*Of the tweets that both the labels and the model called positive or negative, the share where they disagreed.
+
+Price side, on 40 large NSE stocks, September 2022 to November 2026 (`scripts/validate_model.py`):
+
+| Question | Result |
+|---|---|
+| Does the 80% price range hold? | 78.7% of 1,872 past windows |
+| Do the price factors predict the next 20 sessions? | **No.** Mean rank correlation −0.03, t = −0.87 |
+
+The second result is why SentiFi calls its score a summary of current conditions and not a forecast. Each stock page also shows how the price factors would have done on that stock.
+
+## Limits
+
+- News cannot be tested on history, because free feeds do not archive old headlines. SentiFi stores each analysis, so a real record builds up over time.
+- The sentiment benchmark is tweets, not Indian headlines, so accuracy on Indian news is not measured.
+- FinBERT's neutral-point correction was measured on that same benchmark. The accuracy figures do not use it.
+- The 40-stock test uses today's large companies, which flatters the past.
+- Prices come from Yahoo Finance and may be delayed.
+- An overnight fall of more than 26% on an Indian stock is treated as a demerger. The stock page says so when it happens.
+
+## API
+
+| Endpoint | Returns |
+|---|---|
+| `GET /analyze/{ticker}?sources=news,twitter` | The full analysis |
+| `GET /stock/{ticker}?days=30` | Daily bars with the index alongside, and company facts |
+| `GET /board` | Price-factor ranking of 40 NSE stocks |
+| `GET /history/{ticker}` | Stored headlines and scores |
+| `GET /signals/{ticker}` | Past verdicts with the price at the time |
+| `GET /health` | Status and the model in use |
+
+Old and informal names work: `TATAMOTORS`, `zomato` and `state bank of india` all resolve.
+
+## Code
+
+```
+main.py                    starts the API and dashboard
+app/service.py             one analysis, start to finish
+app/scraper/               news feeds, X
+app/sentiment/analyzer.py  FinBERT and the fallback
+app/stock/                 symbols, prices, company facts
+app/quant/                 factors, risk and simulation, historical test
+app/signals/engine.py      news tone and the verdict
+app/dashboard/             interface (Dash); styles in assets/custom.css
+app/cache.py, app/db.py    caching, storage
+tests/                     pytest, no network needed
+```
+
+## Deploy
+
+`render.yaml` deploys to Render with PostgreSQL: New, Blueprint, connect the repository. The app used about 360 MB of memory in local testing on Windows, against the free plan's 512 MB. If it runs short, set `SENTIMENT_MODEL=lexicon`.
+
+## Credits
+
+FinBERT by [ProsusAI](https://huggingface.co/ProsusAI/finbert), ONNX conversion by [Xenova](https://huggingface.co/Xenova/finbert). Archivo typeface under the SIL Open Font License. Benchmark data: [twitter-financial-news-sentiment](https://huggingface.co/datasets/zeroshot/twitter-financial-news-sentiment).
+
+**Ashmit Vijay Singh**, [LinkedIn](https://www.linkedin.com/in/ashmitvsingh/)
+
+For education only; not investment advice.

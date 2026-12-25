@@ -1,196 +1,150 @@
 """
-stock/fetcher.py - Stock price data via yFinance
-Auto-detects Indian stocks and appends .NS suffix.
+stock/fetcher.py - Prices and company facts from Yahoo Finance, cached.
 """
+
+import logging
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import pandas as pd
 import yfinance as yf
-from datetime import datetime, timedelta
 
-# Known Indian tickers on NSE
-# Any ticker not in this set will still try .NS suffix automatically
-INDIAN_TICKERS = {
-    "RELIANCE", "TCS", "INFY", "HDFCBANK", "WIPRO",
-    "TATAMOTORS", "ADANIENT", "BAJFINANCE", "SBIN", "ICICIBANK",
-    "HINDUNILVR", "ITC", "MARUTI", "HCLTECH", "SUNPHARMA",
-    "AXISBANK", "KOTAKBANK", "LT", "NTPC", "POWERGRID",
-    "NATIONALUM", "SAIL", "ONGC", "BPCL", "GAIL",
-    "TATASTEEL", "HINDALCO", "JSWSTEEL", "COALINDIA", "VEDL",
-    "BHARTIARTL", "IDEA", "INFRATEL", "TECHM", "MPHASIS",
-    "DRREDDY", "CIPLA", "DIVISLAB", "BIOCON", "AUROPHARMA",
-    "TITAN", "ASIANPAINT", "PIDILITIND", "BERGEPAINT", "WHIRLPOOL",
-    "ULTRACEMCO", "AMBUJACEM", "ACC", "SHREECEM", "DALMIA",
-    "HDFC", "BAJAJFINSV", "SBILIFE", "HDFCLIFE", "ICICIGI",
-    "ZOMATO", "NYKAA", "PAYTM", "POLICYBZR", "IRCTC",
-    "DMART", "TRENT", "JUBLFOOD", "INDIGO", "SPICEJET",
-    "PNB", "BANKBARODA", "CANBK", "UNIONBANK", "IDFCFIRSTB",
-    "RECLTD", "PFC", "IREDA", "NHPC", "SJVN",
-    "HAL", "BEL", "BHEL", "BEML", "COCHINSHIP",
-    "MRF", "APOLLOTYRE", "BALKRISIND", "CEATLTD",
-    "PIDILITIND", "ASIANPAINT", "BERGERPAINTS",
-}
+from app.cache import cached
+from app.stock.universe import UNIVERSE, UnknownTicker, candidates, display_symbol, short_name
 
-# Ticker name aliases — maps common search terms to NSE symbols
-# Maps user input → correct NSE yFinance symbol
-TICKER_ALIASES = {
-    # National Aluminium — yFinance uses NATIONALUM.NS directly
-    "NATIONALALU": "NATIONALUM",
-    "NATALU": "NATIONALUM",
-    "NALCO": "NATIONALUM",
-    "NALU": "NATIONALUM",
-    # Common shortcuts
-    "STATEBANK": "SBIN",
-    "STATEBANKOFIN": "SBIN",
-    "TATASTL": "TATASTEEL",
-    "BAJAJFIN": "BAJFINANCE",
-    "HDFCBK": "HDFCBANK",
-    "ICICI": "ICICIBANK",
-    "BAJAJFINANCE": "BAJFINANCE",
-    "ADANI": "ADANIENT",
-    "ZOMATO": "ZOMATO",
-}
+log = logging.getLogger("sentifi.stock")
+
+COLUMNS = ["Open", "High", "Low", "Close", "Volume"]
+CURRENCY_SIGNS = {"INR": "₹", "USD": "$", "GBP": "£", "GBp": "p", "EUR": "€", "JPY": "¥"}
 
 
-def normalize_ticker(ticker: str) -> str:
-    t = ticker.upper().strip()
-    # Apply aliases
-    t = TICKER_ALIASES.get(t, t)
-    if "." in t:
-        return t
-    if t in INDIAN_TICKERS:
-        return f"{t}.NS"
-    return t
+def _tidy(df: pd.DataFrame) -> pd.DataFrame:
+    """Date-indexed OHLCV with incomplete and non-positive rows removed."""
+    if df is None or df.empty or not set(COLUMNS) <= set(df.columns):
+        return pd.DataFrame(columns=COLUMNS)
+    df = df[COLUMNS].apply(pd.to_numeric, errors="coerce")
+    df.index = pd.DatetimeIndex(pd.to_datetime(df.index)).tz_localize(None).normalize()
+    df.index.name = "Date"
+    df = df.dropna(subset=["Open", "High", "Low", "Close"])
+    df = df[(df[["Open", "High", "Low", "Close"]] > 0).all(axis=1)]
+    df["Volume"] = df["Volume"].fillna(0)
+    return df[~df.index.duplicated(keep="last")].sort_index()
 
 
-def get_price_history(ticker: str, days: int = 30) -> pd.DataFrame:
-    t = ticker.upper().strip()
-    t = TICKER_ALIASES.get(t, t)  # resolve aliases
-
-    # Build list of tickers to try in order
-    if "." in t:
-        candidates = [t]
-    elif t in INDIAN_TICKERS:
-        candidates = [f"{t}.NS", f"{t}.BO"]
-    else:
-        # Unknown ticker — try NSE, BSE, then as-is (for US stocks like AAPL)
-        candidates = [f"{t}.NS", f"{t}.BO", t]
-
-    for yticker in candidates:
-        print(f"[Fetcher] Trying {yticker}")
-        df = _download(yticker, days)
-        if not df.empty:
-            print(f"[Fetcher] Got data from {yticker}")
-            return df
-
-    return pd.DataFrame()
+def adjust_breaks(df: pd.DataFrame, threshold: float = 0.30) -> tuple[pd.DataFrame, list[str]]:
+    """
+    Yahoo adjusts for splits and dividends but not demergers, which then look like
+    crashes. An overnight fall of more than 26% is treated as one: earlier prices are
+    scaled so the gap disappears. Returns the frame and the dates adjusted.
+    """
+    gap = df["Open"] / df["Close"].shift()
+    breaks = gap[np.log(gap) < -threshold]
+    if breaks.empty:
+        return df, []
+    scale = pd.Series(1.0, index=df.index)
+    for day, ratio in breaks.items():
+        scale[scale.index < day] *= ratio
+    df = df.copy()
+    df[["Open", "High", "Low", "Close"]] = df[["Open", "High", "Low", "Close"]].mul(scale, axis=0)
+    return df, [d.strftime("%Y-%m-%d") for d in breaks.index]
 
 
-def _download(yticker: str, days: int) -> pd.DataFrame:
-    end = datetime.today()
-    start = end - timedelta(days=days + 5)
-    try:
-        df = yf.download(yticker, start=start, end=end, progress=False, auto_adjust=False)
-        if df.empty:
-            return pd.DataFrame()
-        df = df.reset_index()
-        if isinstance(df.columns, pd.MultiIndex):
-            df.columns = [col[0] for col in df.columns]
-        needed = ["Date", "Open", "High", "Low", "Close", "Volume"]
-        for col in needed:
-            if col not in df.columns:
-                return pd.DataFrame()
-        df = df[needed].copy()
-        for col in ["Open", "High", "Low", "Close"]:
-            df[col] = pd.to_numeric(df[col], errors="coerce")
-        df = df.dropna(subset=["Close"])
-        if df.empty:
-            return pd.DataFrame()
-        closes = df["Close"].values.astype(np.float64)
-        pct = np.concatenate([[np.nan], np.diff(closes) / closes[:-1] * 100])
-        df["pct_change"] = np.round(pct, 4)
-        df["direction"] = np.where(pct >= 0, "up", "down")
-        for col in ["Open", "High", "Low", "Close"]:
-            df[col] = np.round(df[col].values.astype(np.float64), 2)
-        df["Volume"] = df["Volume"].fillna(0).astype(np.int64)
-        df["Date"] = df["Date"].astype(str)
-        df = df.where(pd.notnull(df), None)
-        return df.reset_index(drop=True)
-    except Exception as e:
-        print(f"[yFinance] {yticker}: {e}")
-        return pd.DataFrame()
-
-
-def get_ticker_info(ticker: str) -> dict:
-    t = ticker.upper().strip()
-    if "." in t:
-        yticker = t
-    elif t in INDIAN_TICKERS:
-        yticker = f"{t}.NS"
-    else:
-        yticker = f"{t}.NS"  # try NSE first for unknown
-
-    currency = "INR" if yticker.endswith(".NS") or yticker.endswith(".BO") else "USD"
-    sym = "₹" if currency == "INR" else "$"
-
-    try:
-        stock = yf.Ticker(yticker)
-        fi = stock.fast_info
-        high52 = getattr(fi, "year_high", None)
-        low52 = getattr(fi, "year_low", None)
-        price = getattr(fi, "last_price", None)
-        mc = getattr(fi, "market_cap", None)
-
-        # If fast_info returns nothing, try US ticker
-        if not price and not yticker.endswith((".NS", ".BO")):
-            currency = "USD"
-            sym = "$"
-
-        if mc and currency == "INR":
-            mc_display = f"₹{round(mc/1e7):,} Cr"
-        elif mc:
-            mc_display = f"${mc/1e9:.1f}B"
-        else:
-            mc_display = "N/A"
-
-        try:
-            info = stock.info
-            name = info.get("longName") or info.get("shortName") or ticker
-            sector = info.get("sector") or info.get("industry") or "N/A"
-            pe = round(info.get("trailingPE", 0), 2) if info.get("trailingPE") else "N/A"
-        except:
-            name = ticker
-            sector = "N/A"
-            pe = "N/A"
-
-        return {
-            "name": name,
-            "sector": sector,
-            "market_cap": mc_display,
-            "current_price": f"{sym}{round(price, 2)}" if price else "N/A",
-            "52w_high": f"{sym}{round(high52, 2)}" if high52 else "N/A",
-            "52w_low": f"{sym}{round(low52, 2)}" if low52 else "N/A",
-            "pe_ratio": pe,
-            "currency": currency,
-            "exchange": "NSE" if yticker.endswith(".NS") else "BSE" if yticker.endswith(".BO") else "NYSE/NASDAQ",
-        }
-    except Exception as e:
-        print(f"[Info] Error {yticker}: {e}")
-        return {"name": ticker, "currency": currency, "exchange": "NSE"}
-
-
-def get_summary_stats(df: pd.DataFrame) -> dict:
+@cached(ttl=600, maxsize=128)
+def load_history(yahoo_symbol: str) -> pd.DataFrame:
+    """Five years of daily bars, adjusted for splits and dividends."""
+    df = _tidy(yf.Ticker(yahoo_symbol).history(period="5y", auto_adjust=True))
     if df.empty:
-        return {}
-    closes = df["Close"].values.astype(np.float64)
-    closes = closes[~np.isnan(closes)]
-    if len(closes) == 0:
-        return {}
+        raise UnknownTicker(yahoo_symbol)
+    adjusted_on: list[str] = []
+    if yahoo_symbol.endswith((".NS", ".BO")):
+        df, adjusted_on = adjust_breaks(df)
+    df.attrs["adjusted_on"] = adjusted_on
+    return df
+
+
+@cached(ttl=24 * 3600, maxsize=512)
+def resolve(text: str) -> str:
+    """Turn user input into a Yahoo symbol that has prices, or raise UnknownTicker."""
+    options = candidates(text)
+    if len(options) > 1:
+        # Ask every exchange at once and keep the preferred order.
+        with ThreadPoolExecutor(len(options)) as pool:
+            found = list(pool.map(_exists, options))
+        options = [o for o, ok in zip(options, found) if ok]
+    elif options and not _exists(options[0]):
+        options = []
+    if options:
+        return options[0]
+    raise UnknownTicker(text)
+
+
+def _exists(yahoo_symbol: str) -> bool:
+    try:
+        load_history(yahoo_symbol)
+        return True
+    except UnknownTicker:
+        return False
+
+
+def benchmark_for(yahoo_symbol: str) -> tuple[str, str]:
+    if yahoo_symbol.endswith((".NS", ".BO")):
+        return "^NSEI", "Nifty 50"
+    return "^GSPC", "S&P 500"
+
+
+def _number(value) -> float | None:
+    try:
+        value = float(value)
+    except (TypeError, ValueError):
+        return None
+    return value if np.isfinite(value) else None
+
+
+@cached(ttl=6 * 3600, maxsize=256)
+def _raw_info(yahoo_symbol: str) -> dict:
+    info = yf.Ticker(yahoo_symbol).info
+    if not info or not (info.get("longName") or info.get("shortName")):
+        raise ValueError("no company profile")
+    return info
+
+
+def get_company(yahoo_symbol: str) -> dict:
+    """Company facts as plain numbers. A missing field is None, never a guess."""
+    symbol = display_symbol(yahoo_symbol)
+    indian = yahoo_symbol.endswith((".NS", ".BO"))
+    try:
+        info = _raw_info(yahoo_symbol)
+    except Exception as exc:
+        log.warning("Company facts unavailable for %s: %s", yahoo_symbol, exc)
+        info = {}
+    known = UNIVERSE.get(symbol) if indian else None
+    currency = info.get("currency") or ("INR" if indian else "USD")
     return {
-        "mean_price": round(float(np.mean(closes)), 2),
-        "std_price": round(float(np.std(closes)), 2),
-        "min_price": round(float(np.min(closes)), 2),
-        "max_price": round(float(np.max(closes)), 2),
-        "price_range": round(float(np.ptp(closes)), 2),
-        "volatility_pct": round(float(np.std(closes) / np.mean(closes) * 100), 2),
+        "symbol": symbol,
+        "yahoo_symbol": yahoo_symbol,
+        "name": known[0] if known else short_name(info.get("longName") or info.get("shortName") or symbol),
+        "sector": known[1] if known else info.get("sector"),
+        "exchange": "NSE" if yahoo_symbol.endswith(".NS") else "BSE" if yahoo_symbol.endswith(".BO")
+                    else info.get("fullExchangeName") or "US",
+        "currency": currency,
+        "currency_sign": CURRENCY_SIGNS.get(currency, f"{currency} "),
+        "market_cap": _number(info.get("marketCap")),
+        "pe_ratio": _number(info.get("trailingPE")),
+        "price_to_book": _number(info.get("priceToBook")),
     }
+
+
+@cached(ttl=900, maxsize=4)
+def load_many(yahoo_symbols: tuple[str, ...]) -> dict[str, pd.DataFrame]:
+    """Two years of bars for many symbols in one batched download."""
+    raw = yf.download(list(yahoo_symbols), period="2y", auto_adjust=True, group_by="ticker",
+                      progress=False, threads=8)
+    out = {}
+    for symbol in yahoo_symbols:
+        if symbol in raw.columns.get_level_values(0):
+            df, _ = adjust_breaks(_tidy(raw[symbol]))
+            if len(df) > 130:
+                out[symbol] = df
+    if not out:
+        raise ConnectionError("no prices returned")
+    return out

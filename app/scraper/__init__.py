@@ -1,4 +1,4 @@
-from .reddit import scrape_reddit
+from .news import scrape_news
 from .twitter import scrape_twitter
 
-__all__ = ["scrape_reddit", "scrape_twitter"]
+__all__ = ["scrape_news", "scrape_twitter"]

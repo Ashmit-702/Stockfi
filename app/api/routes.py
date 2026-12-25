@@ -1,22 +1,24 @@
-import math
-import pandas as pd
-from fastapi import APIRouter, Depends, Query
-from sqlalchemy.orm import Session
-from datetime import datetime
-from concurrent.futures import ThreadPoolExecutor, as_completed
+"""
+api/routes.py - REST endpoints. All analysis lives in app/service.py.
+"""
 
-from app.db import get_db, SentimentRecord, SignalRecord
-from app.scraper.reddit import scrape_reddit
-from app.scraper.twitter import scrape_twitter
-from app.sentiment.analyzer import analyze_dataframe
-from app.signals.engine import compute_signal
-from app.stock.fetcher import get_price_history, get_ticker_info, get_summary_stats
+import math
+from datetime import datetime, timezone
+
+from fastapi import APIRouter, Depends, HTTPException, Query
+from sqlalchemy.orm import Session
+
+from app import service
+from app.db import SentimentRecord, SignalRecord, get_db
+from app.sentiment.analyzer import model_name
+from app.stock.fetcher import get_company, resolve
+from app.stock.universe import UnknownTicker, candidates, display_symbol
 
 router = APIRouter()
 
 
 def clean_nans(obj):
-    if isinstance(obj, float) and (math.isnan(obj) or math.isinf(obj)):
+    if isinstance(obj, float) and not math.isfinite(obj):
         return None
     if isinstance(obj, dict):
         return {k: clean_nans(v) for k, v in obj.items()}
@@ -25,122 +27,83 @@ def clean_nans(obj):
     return obj
 
 
+def _run(fn, *args):
+    """Translate analysis errors into honest HTTP statuses."""
+    try:
+        return fn(*args)
+    except UnknownTicker:
+        raise HTTPException(404, "No exchange lists that symbol. Try an NSE symbol such as RELIANCE.")
+    except service.NotEnoughHistory as exc:
+        raise HTTPException(422, str(exc))
+    except Exception as exc:
+        raise HTTPException(503, "Market data is unavailable right now. Try again in a minute.") from exc
+
+
+def _stored_symbol(ticker: str) -> str:
+    """The symbol history is stored under; no network needed."""
+    options = candidates(ticker)
+    return display_symbol(options[0])[:10] if options else ticker.upper()[:10]
+
+
 @router.get("/health")
 def health_check():
-    return {"status": "ok", "timestamp": datetime.utcnow().isoformat()}
+    return {"status": "ok", "sentiment_model": model_name(), "timestamp": datetime.now(timezone.utc).isoformat()}
 
 
 @router.get("/analyze/{ticker}")
-def analyze_ticker(
-    ticker: str,
-    sources: str = Query(default="reddit,twitter"),
-    limit: int = Query(default=40, ge=5, le=100),
-    db: Session = Depends(get_db),
-):
-    ticker = ticker.upper()
-    source_list = [s.strip().lower() for s in sources.split(",")]
-    frames = []
-
-    with ThreadPoolExecutor(max_workers=2) as executor:
-        futures = {}
-        if "reddit" in source_list:
-            futures["reddit"] = executor.submit(scrape_reddit, ticker, limit)
-        if "twitter" in source_list:
-            futures["twitter"] = executor.submit(scrape_twitter, ticker, limit)
-        for name, future in futures.items():
-            try:
-                df = future.result(timeout=35)
-                if not df.empty:
-                    frames.append(df)
-            except Exception as e:
-                print(f"[API] {name} failed: {e}")
-
-    if not frames:
-        return {
-            "ticker": ticker, "signal": "HOLD",
-            "avg_score": 0.0, "weighted_score": 0.0,
-            "confidence": 0.0, "post_count": 0,
-            "reddit_score": None, "twitter_score": None,
-            "label_distribution": {"positive": 0, "neutral": 1, "negative": 0},
-            "reasoning": f"No posts found for ${ticker}. Try a popular ticker like RELIANCE or TCS.",
-        }
-
-    combined_df = pd.concat(frames, ignore_index=True)
-    analyzed_df = analyze_dataframe(combined_df)
-
-    try:
-        for _, row in analyzed_df.iterrows():
-            db.add(SentimentRecord(
-                ticker=ticker, source=row["source"],
-                text=row["text"][:500], score=float(row["score"]),
-                label=row["label"], confidence=float(row["confidence"]),
-            ))
-        db.commit()
-    except Exception as e:
-        print(f"[DB] {e}")
-
-    signal = compute_signal(analyzed_df, ticker)
-
-    try:
-        db.add(SignalRecord(
-            ticker=ticker, signal=signal.signal,
-            avg_score=signal.avg_score, weighted_score=signal.weighted_score,
-            post_count=signal.post_count, reddit_score=signal.reddit_score,
-            twitter_score=signal.twitter_score,
-        ))
-        db.commit()
-    except Exception as e:
-        print(f"[DB Signal] {e}")
-
+def analyze_ticker(ticker: str, sources: str = Query(default="news,twitter")):
+    """Verdict with its parts, news reading, risk, price range and track record."""
+    wanted = {"news" if s.strip().lower() == "reddit" else s.strip().lower() for s in sources.split(",")}
+    chosen = tuple(s for s in ("news", "twitter") if s in wanted)
+    if not chosen:
+        raise HTTPException(422, "sources must include news, twitter or both.")
+    result = _run(service.analyze, ticker, chosen)
+    news, verdict = result["news"], result["verdict"]
     return clean_nans({
-        "ticker": ticker, "signal": signal.signal,
-        "avg_score": signal.avg_score, "weighted_score": signal.weighted_score,
-        "confidence": signal.confidence, "post_count": signal.post_count,
-        "reddit_score": signal.reddit_score, "twitter_score": signal.twitter_score,
-        "label_distribution": signal.label_distribution,
-        "reasoning": signal.reasoning,
+        # Flat fields from version 1 of this endpoint.
+        "signal": verdict["signal"], "avg_score": news["avg_score"], "weighted_score": news["weighted_score"],
+        "confidence": verdict["lean_probability"], "post_count": news["post_count"],
+        "news_score": news["news_score"], "reddit_score": news["news_score"], "twitter_score": news["twitter_score"],
+        "label_distribution": news["label_distribution"], "reasoning": verdict["summary"],
+        **result,
     })
 
 
 @router.get("/stock/{ticker}")
-def stock_data(ticker: str, days: int = Query(default=30, ge=1, le=365)):
-    ticker = ticker.upper()
-    df = get_price_history(ticker, days=days)
-    info = get_ticker_info(ticker)
-    stats = get_summary_stats(df) if not df.empty else {}
-    prices = df.to_dict(orient="records") if not df.empty else []
-    return clean_nans({"ticker": ticker, "info": info, "stats": stats, "prices": prices})
+def stock_data(ticker: str, days: int = Query(default=30, ge=1, le=1250)):
+    """Adjusted daily bars (`days` counts trading sessions) and company facts."""
+    df = _run(service.price_series, ticker, days)
+    prices = df.reset_index().round(4)
+    prices["Date"] = prices["Date"].dt.strftime("%Y-%m-%d")
+    symbol = _run(resolve, ticker)
+    return clean_nans({"ticker": display_symbol(symbol), "info": get_company(symbol),
+                       "prices": prices.to_dict(orient="records")})
+
+
+@router.get("/board")
+def board():
+    """Price-factor ranking of 40 large NSE names."""
+    return clean_nans(_run(service.board))
 
 
 @router.get("/history/{ticker}")
-def sentiment_history(ticker: str, limit: int = Query(default=100), db: Session = Depends(get_db)):
-    ticker = ticker.upper()
-    records = (
-        db.query(SentimentRecord)
-        .filter(SentimentRecord.ticker == ticker)
-        .order_by(SentimentRecord.created_at.desc())
-        .limit(limit).all()
-    )
-    if not records:
-        return {"ticker": ticker, "total_records": 0, "records": []}
-    df = pd.DataFrame([{
-        "text": r.text, "source": r.source, "score": r.score,
-        "label": r.label, "confidence": r.confidence, "created_at": str(r.created_at),
-    } for r in records])
-    return {"ticker": ticker, "total_records": len(records), "records": df.head(50).to_dict(orient="records")}
+def sentiment_history(ticker: str, limit: int = Query(default=100, ge=1, le=500), db: Session = Depends(get_db)):
+    symbol = _stored_symbol(ticker)
+    records = (db.query(SentimentRecord).filter(SentimentRecord.ticker == symbol)
+               .order_by(SentimentRecord.created_at.desc()).limit(limit).all())
+    return {"ticker": symbol, "total_records": len(records), "records": [{
+        "text": r.text, "source": r.source, "score": r.score, "label": r.label,
+        "confidence": r.confidence, "created_at": str(r.created_at),
+    } for r in records]}
 
 
 @router.get("/signals/{ticker}")
-def signal_history(ticker: str, limit: int = Query(default=20), db: Session = Depends(get_db)):
-    ticker = ticker.upper()
-    signals = (
-        db.query(SignalRecord)
-        .filter(SignalRecord.ticker == ticker)
-        .order_by(SignalRecord.created_at.desc())
-        .limit(limit).all()
-    )
-    return {"ticker": ticker, "signals": [{
-        "signal": s.signal, "avg_score": s.avg_score,
-        "weighted_score": s.weighted_score, "post_count": s.post_count,
+def signal_history(ticker: str, limit: int = Query(default=20, ge=1, le=500), db: Session = Depends(get_db)):
+    symbol = _stored_symbol(ticker)
+    signals = (db.query(SignalRecord).filter(SignalRecord.ticker == symbol)
+               .order_by(SignalRecord.created_at.desc()).limit(limit).all())
+    return {"ticker": symbol, "signals": [{
+        "signal": s.signal, "conviction": s.conviction, "price": s.price, "model": s.model,
+        "avg_score": s.avg_score, "weighted_score": s.weighted_score, "post_count": s.post_count,
         "created_at": str(s.created_at),
     } for s in signals]}
